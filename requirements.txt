@@ -1,0 +1,11 @@
+# Core (installed into .venv, see install.sh)
+mcp>=1.28
+pillow>=10
+dbus-fast>=2
+
+# NOT pip-installable (system packages, already present on this machine):
+#   python3-gi + gir1.2-atspi-2.0   -> UI automation (AT-SPI2)
+#   python3-xlib                    -> X11 backend
+#   kdialog or zenity               -> consent dialogs
+#   spectacle (KDE)                 -> screenshot fallback on Plasma
+#   tesseract-ocr (+ tesseract-ocr-eng) -> optional OCR on screenshots
