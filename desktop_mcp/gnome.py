@@ -9,15 +9,17 @@ What GNOME's public D-Bus surface allows:
 - input: uinput (global) — works unchanged; workspaces can be driven with
   key chords (Super+Page_Up/Down) via input_press.
 
-What is NOT available without a Shell extension: window enumeration and
-window management. There is no public API (Eval is disabled by default,
-ListWindows was removed). Those methods raise a clear error pointing at the
-AT-SPI a11y tools, which DO work on GNOME.
+Window enumeration/management and screen capture are served by the bundled
+companion extension (gnome-extension/, org.gnome.Shell.DesktopMCP) because
+GNOME 49+ locked the private Screenshot API and removed Eval plus every
+public window API. Without the extension those methods raise a clear error
+pointing at the extension or the AT-SPI a11y tools, which work without it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import tempfile
@@ -37,6 +39,8 @@ SHELL_PATH = "/org/gnome/Shell"
 SS_IFACE = "org.gnome.Shell.Screenshot"
 DC_DEST = "org.gnome.Mutter.DisplayConfig"
 DC_PATH = "/org/gnome/Mutter/DisplayConfig"
+DMCP_IFACE = "org.gnome.Shell.DesktopMCP"
+DMCP_PATH = "/org/gnome/Shell/DesktopMCP"
 
 
 class GnomeError(RuntimeError):
@@ -44,9 +48,11 @@ class GnomeError(RuntimeError):
 
 
 _NOT_SUPPORTED = (
-    "GNOME has no public window API (Eval disabled, ListWindows removed in 45+). "
-    "Use the AT-SPI accessibility tools (list_apps/element ops) or key chords via "
-    "input_press (Super/Meta) instead; window mgmt would need a Shell extension.")
+    "GNOME 49+ has no public window API (Eval and Screenshot allow-listed, "
+    "ListWindows removed). Install the bundled companion extension to enable "
+    "this: `gnome-extensions install --force <repo>/gnome-extension && "
+    "gnome-extensions enable desktopmcp@local`. Without it use the AT-SPI "
+    "accessibility tools (list_apps/element ops) or key chords via input_press.")
 
 
 class GnomeBackend(Backend):
@@ -56,6 +62,8 @@ class GnomeBackend(Backend):
         self._conn = None
         self._injector: Injector | None = None
         self._injector_lock = asyncio.Lock()
+        self._ss_api: tuple[str, str, dict[str, str]] | None = None
+        self._dmcp_ok: bool | None = None
 
     # ---------------- D-Bus plumbing ----------------
 
@@ -78,14 +86,30 @@ class GnomeBackend(Backend):
 
     # ---------------- capture ----------------
 
-    async def _screenshot_methods(self) -> dict[str, str]:
-        """name -> in-signature of Screenshot-like methods on the D-Bus."""
-        body = await self._call(SHELL, SHELL_PATH,
-                                "org.freedesktop.DBus.Introspectable", "Introspect")
-        root = ElementTree.fromstring(body[0])
-        methods: dict[str, str] = {}
-        for node in root.iter("node"):
-            for iface in node.findall("interface"):
+    async def _screenshot_api(self) -> tuple[str, str, dict[str, str]]:
+        """(bus-name, object-path, {method: in-signature}) for the screenshot API.
+
+        Historically the interface lived at org.gnome.Shell /org/gnome/Shell;
+        GNOME 49+ moved it to its own name/path org.gnome.Shell.Screenshot.
+        Introspection is not recursive, so probe each candidate location."""
+        if self._ss_api is not None:
+            return self._ss_api
+        candidates = [
+            ("org.gnome.Shell.Screenshot", "/org/gnome/Shell/Screenshot"),
+            (SHELL, "/org/gnome/Shell/Screenshot"),
+            (SHELL, SHELL_PATH),
+            (SHELL, "/org/gnome/ScreenShot"),  # pre-3.28 capitalisation
+        ]
+        for dest, path in candidates:
+            try:
+                body = await self._call(dest, path,
+                                        "org.freedesktop.DBus.Introspectable",
+                                        "Introspect")
+                root = ElementTree.fromstring(body[0])
+            except Exception:
+                continue
+            methods: dict[str, str] = {}
+            for iface in root.iter("interface"):
                 if iface.get("name") != SS_IFACE:
                     continue
                 for m in iface.findall("method"):
@@ -94,17 +118,21 @@ class GnomeBackend(Backend):
                         sig = "".join(a.get("type") for a in m.findall("arg")
                                       if a.get("direction") == "in")
                         methods[m.get("name")] = sig
-        if not methods:
-            raise GnomeError("org.gnome.Shell.Screenshot interface not found")
-        return methods
+            if methods:
+                self._ss_api = (dest, path, methods)
+                return self._ss_api
+        raise GnomeError("org.gnome.Shell.Screenshot interface not found")
 
     def _build_args(self, sig: str, filename: str, include_cursor: bool) -> list:
         args = []
+        seen_b = 0
         for t in sig:
             if t == "s":
                 args.append(filename)
             elif t == "b":
-                args.append(bool(include_cursor))
+                seen_b += 1
+                # first bool is include-cursor; any further one is "flash" -> off
+                args.append(bool(include_cursor) if seen_b == 1 else False)
             elif t == "u":
                 args.append(0)  # flags: none (CURSOR flag exists on newer API)
             elif t == "a{sv}":
@@ -115,18 +143,28 @@ class GnomeBackend(Backend):
         return args
 
     async def _grab_png(self, include_cursor: bool) -> tuple[bytes, int, int]:
+        if await self._extension_available():
+            try:
+                _, raw = await self._dmcp("capture",
+                                          {"include_cursor": include_cursor})
+                if raw:
+                    import io
+                    from PIL import Image
+                    img = Image.open(io.BytesIO(raw))
+                    return raw, img.width, img.height
+            except Exception as e:  # fall through to D-Bus screenshot
+                log.debug("extension capture failed: %s", e)
         fd, path = tempfile.mkstemp(prefix="desktop-mcp-gnome-", suffix=".png")
         os.close(fd)
         try:
-            methods = await self._screenshot_methods()
-            # prefer stage capture (newer, flags-based), fall back to Screenshot
+            dest, obj, methods = await self._screenshot_api()
+            # prefer the classic Screenshot method, then stage-capture variants
             order = sorted(methods, key=lambda m: 0 if m == "Screenshot" else 1)
             last_err: Exception | None = None
-            for name in (m for m in methods if m != "Screenshot") + tuple(
-                    m for m in methods if m == "Screenshot"):
+            for name in order:
                 sig = methods[name]
                 try:
-                    reply = await self._call(SHELL, SHELL_PATH, SS_IFACE, name,
+                    reply = await self._call(dest, obj, SS_IFACE, name,
                                              sig, self._build_args(sig, path,
                                                                    include_cursor))
                 except GnomeError as e:
@@ -177,10 +215,18 @@ class GnomeBackend(Backend):
     async def capture(self, mode: str, monitor: str | None = None, window: str | None = None,
                       region: tuple[int, int, int, int] | None = None,
                       include_cursor: bool = False) -> CapResult:
-        if mode == "window":
-            raise NotSupportedError(_NOT_SUPPORTED)
-        if mode == "activewindow":
-            raise NotSupportedError(_NOT_SUPPORTED)
+        if mode in ("window", "activewindow"):
+            if not await self._extension_available():
+                raise NotSupportedError(_NOT_SUPPORTED)
+            w = await self._win_json("active" if mode == "activewindow"
+                                     else window)
+            png, _, _ = await self._grab_png(include_cursor)
+            png, cw, ch = await asyncio.to_thread(
+                self._crop, png, w["x"], w["y"], w["width"], w["height"])
+            return CapResult(png=png, meta={
+                "width": cw, "height": ch, "capture": mode, "via": "gnome-shell",
+                "note": "stage capture cropped to window frame; occluded "
+                        "parts show overlapping windows"})
         png, w, h = await self._grab_png(include_cursor)
         if mode == "screen":
             mons = await self.monitors()
@@ -214,45 +260,44 @@ class GnomeBackend(Backend):
             raise
 
     async def _monitors_displayconfig(self) -> list[Monitor]:
-        body = await self._call(DC_DEST, DC_PATH, DC_IFACE := "org.gnome.Mutter.DisplayConfig",
+        body = await self._call(DC_DEST, DC_PATH,
+                                "org.gnome.Mutter.DisplayConfig",
                                 "GetCurrentState")
-        # (u version, s serial, a(uso) resources, a(so) monitors,
-        #  a(iiusa{sv}) logical_monitors, (ii) ...)
-        resources = {}
-        for grp in body:
-            if isinstance(grp, list) and grp and isinstance(grp[0], list) \
-                    and len(grp[0]) == 3 and isinstance(grp[0][0], str):
-                resources = {r[0]: r[1] for r in grp}
-        logical = None
-        for grp in body:
-            if isinstance(grp, list) and grp and isinstance(grp[0], (list, tuple)) \
-                    and len(grp[0]) >= 4 and isinstance(grp[0][0], int) \
-                    and isinstance(grp[0][2], float):
-                logical = grp
-        if not logical:
-            raise GnomeError("GetCurrentState: logical monitors not found")
-        monitors = []
+        # GNOME >= 48: (serial, monitors, logical, properties) with
+        #   monitor = ((connector, vendor, product, serial), modes, props)
+        #   mode    = (id, width, height, refresh, max-scale, scales, props)
+        #   logical = (x, y, scale, transform, primary, [(connector,..)], props)
+        # Older GNOME has an entirely different layout -> XWayland fallback.
+        try:
+            _serial, monitors, logical, *_rest = body
+        except ValueError:
+            raise GnomeError("GetCurrentState: unexpected reply shape")
+        if not (monitors and logical
+                and isinstance(monitors[0][0], (list, tuple))
+                and isinstance(logical[0][0], int)):
+            raise GnomeError("GetCurrentState: unsupported display layout")
+        current: dict[str, tuple[int, int]] = {}
+        model: dict[str, str | None] = {}
+        for mon in monitors:
+            conn = str(mon[0][0])
+            vendor = str(mon[0][1]) if len(mon[0]) > 1 else ""
+            product = str(mon[0][2]) if len(mon[0]) > 2 else ""
+            model[conn] = (f"{vendor} {product}".strip() or None)
+            for mode in mon[1]:
+                props = mode[6] if len(mode) > 6 else {}
+                if isinstance(props, dict) and props.get("is-current"):
+                    current[conn] = (int(mode[1]), int(mode[2]))
+        out: list[Monitor] = []
         for e in logical:
-            res = e[6][0] if len(e) > 6 and isinstance(e[6], (list, tuple)) else None
-            monitors.append(Monitor(
-                name=str(resources.get(res, res or f"out{len(monitors)}")),
-                model=None, x=int(e[0]), y=int(e[1]),
-                width=0, height=0,  # filled from mode below
-                scale=float(e[2]), primary=bool(e[5]) if len(e) > 5 else False))
-        # sizes from resource modes: resource props carry current mode —
-        # cheaper: fall back to the stage (screen) size per monitor layout
-        mons = await asyncio.to_thread(self._monitors_xwayland)
-        if mons and len(mons) == len(monitors):
-            for m, x in zip(monitors, mons):
-                m.width, m.height = x.width, x.height
-                m.model = x.model
-        elif mons:
-            total_w = sum(m.width for m in mons) or 1
-            for m in monitors:
-                m.width, m.height = mons[0].width, mons[0].height
-        if any(m.width == 0 for m in monitors):
+            conns = e[5] or [()]
+            name = str(conns[0][0])
+            w, h = current.get(name, (0, 0))
+            out.append(Monitor(name=name, model=model.get(name),
+                               x=int(e[0]), y=int(e[1]), width=w, height=h,
+                               scale=float(e[2]), primary=bool(e[4])))
+        if any(m.width == 0 for m in out):
             raise GnomeError("could not determine monitor sizes")
-        return monitors
+        return out
 
     @staticmethod
     def _monitors_xwayland() -> list[Monitor]:
@@ -275,42 +320,160 @@ class GnomeBackend(Backend):
         except Exception:
             return []
 
-    # ---------------- unsupported window ops ----------------
+    # ---------------- window ops via the companion extension ----------------
+    # GNOME 49+ removed every public window API; the bundled extension in
+    # gnome-extension/ runs inside the Shell and exports
+    # org.gnome.Shell.DesktopMCP. Without it these methods raise a clear
+    # pointer to the AT-SPI a11y tools + the extension.
+
+    async def _dmcp(self, method: str, params: dict | None = None
+                    ) -> tuple[dict, bytes]:
+        """Call the desktopMCP Shell extension -> (json result, binary)."""
+        conn = await self._connect()
+        msg = Message(destination=SHELL, path=DMCP_PATH, interface=DMCP_IFACE,
+                      member="Call", signature="ss",
+                      body=[method, json.dumps(params or {})])
+        reply = await conn.call(msg)
+        if reply.message_type == MessageType.ERROR:
+            raise GnomeError(f"{method} failed: {reply.error_name}: "
+                             f"{reply.body[0] if reply.body else ''}")
+        raw = bytes(reply.body[1]) if reply.body[1] else b""
+        return json.loads(reply.body[0]), raw
+
+    async def _extension_available(self) -> bool:
+        if self._dmcp_ok is None:
+            try:
+                r, _ = await self._dmcp("ping")
+                self._dmcp_ok = bool(r.get("ok"))
+            except Exception:
+                self._dmcp_ok = False
+        return self._dmcp_ok
+
+    def _need_extension(self) -> None:
+        raise NotSupportedError(_NOT_SUPPORTED)
+
+    @staticmethod
+    def _wid(window: str) -> int:
+        try:
+            return int(window)
+        except (TypeError, ValueError):
+            raise GnomeError(f"invalid window id {window!r}")
+
+    @staticmethod
+    def _wininfo(w: dict) -> WinInfo:
+        return WinInfo(id=str(w["id"]), title=w.get("title") or None,
+                       wm_class=w.get("app") or None, pid=w.get("pid"),
+                       x=w.get("x"), y=w.get("y"),
+                       width=w.get("width"), height=w.get("height"),
+                       minimized=bool(w.get("minimized")),
+                       active=bool(w.get("focused")),
+                       fullscreen=bool(w.get("fullscreen")),
+                       maximize_mode=3 if w.get("maximized") else 0,
+                       raw=w)
+
+    async def _win_json(self, window: str) -> dict:
+        if str(window) in ("active", "0"):
+            st, _ = await self._dmcp("get_state")
+            if st.get("active_id") is None:
+                raise GnomeError("no active window")
+            window = st["active_id"]
+        r, _ = await self._dmcp("window_info", {"id": self._wid(window)})
+        return r["window"]
 
     async def windows(self) -> list[WinInfo]:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        r, _ = await self._dmcp("windows")
+        return [self._wininfo(w) for w in r["windows"]]
 
     async def active_window(self) -> WinInfo | None:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        st, _ = await self._dmcp("get_state")
+        if st.get("active_id") is None:
+            return None
+        return self._wininfo(await self._win_json(st["active_id"]))
 
     async def window_info(self, window: str) -> WinInfo:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        return self._wininfo(await self._win_json(window))
 
     async def activate(self, window: str) -> None:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        await self._dmcp("activate", {"id": self._wid(window)})
 
     async def close(self, window: str) -> None:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        await self._dmcp("close", {"id": self._wid(window)})
 
     async def minimize(self, window: str, minimize: bool = True) -> WinInfo:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        await self._dmcp("minimize", {"id": self._wid(window),
+                                      "minimize": bool(minimize)})
+        return await self.window_info(window)
 
     async def set_maximize(self, window: str, mode: str) -> WinInfo:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        m = {"restore": "none", "none": "none", "h": "horizontal",
+             "v": "vertical", "full": "both", "both": "both"}.get(
+                 str(mode), str(mode))
+        await self._dmcp("maximize", {"id": self._wid(window), "mode": m})
+        return await self.window_info(window)
 
     async def set_fullscreen(self, window: str, on: bool) -> WinInfo:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        await self._dmcp("fullscreen", {"id": self._wid(window),
+                                        "on": bool(on)})
+        return await self.window_info(window)
 
     async def move_resize(self, window: str, x, y, width, height) -> WinInfo:
-        raise NotSupportedError(_NOT_SUPPORTED)
+        if not await self._extension_available():
+            self._need_extension()
+        await self._dmcp("move_resize", {"id": self._wid(window),
+                                         "x": x, "y": y,
+                                         "width": width, "height": height})
+        info = await self.window_info(window)
+        # mutter relayouts asynchronously; follow until close enough
+        want = (x, y, width, height)
+        for _ in range(10):
+            got = (info.x, info.y, info.width, info.height)
+            if all(a is None or abs(a - b) <= 12
+                   for a, b in zip(got, want)
+                   if b is not None):
+                break
+            await asyncio.sleep(0.15)
+            info = await self.window_info(window)
+        return info
 
     async def desktops(self) -> list[dict]:
-        raise NotSupportedError("GNOME workspaces are dynamic with no stable API; "
-                         "use input_press with super+Prior/Next chords instead")
+        if not await self._extension_available():
+            raise NotSupportedError(
+                "GNOME workspaces are dynamic with no public API. Install the "
+                "bundled gnome-extension for workspace support, or use "
+                "input_press with super+Prior/Next chords.")
+        r, _ = await self._dmcp("workspaces")
+        return r["workspaces"]
 
     async def switch_desktop(self, desktop: str) -> None:
-        raise NotSupportedError("GNOME workspaces are dynamic; switch with key chords "
-                         "(input_press 'super+Next') instead")
+        if not await self._extension_available():
+            raise NotSupportedError(
+                "GNOME workspaces have no public API; install the bundled "
+                "gnome-extension or use key chords (super+Next).")
+        await self._dmcp("switch_workspace", {"desktop": desktop})
+
+    async def set_desktop(self, window: str, desktop: str) -> None:
+        if not await self._extension_available():
+            raise NotSupportedError(
+                "GNOME workspaces have no public API; install the bundled "
+                "gnome-extension first.")
+        await self._dmcp("move_to_workspace", {"id": self._wid(window),
+                                               "desktop": desktop})
 
     # ---------------- input ----------------
 
@@ -330,6 +493,13 @@ class GnomeBackend(Backend):
             return self._injector
 
     async def cursor_position(self) -> tuple[int, int] | None:
+        if await self._extension_available():
+            try:
+                st, _ = await self._dmcp("get_state")
+                if st.get("cursor"):
+                    return int(st["cursor"][0]), int(st["cursor"][1])
+            except Exception:
+                pass
         pos = await asyncio.to_thread(self._cursor_via_xwayland)
         if pos:
             return pos

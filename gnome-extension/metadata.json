@@ -1,0 +1,8 @@
+{
+  "uuid": "desktopmcp@local",
+  "name": "desktopMCP",
+  "description": "Local control API (window management + capture) for the desktopMCP server. No data leaves the machine.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/LD-Reborn/desktopMCP",
+  "version": 1
+}
