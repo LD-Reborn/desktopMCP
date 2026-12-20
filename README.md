@@ -10,6 +10,12 @@ virtual desktops, and drive app widgets via accessibility — but **only after y
 approve each permission** in a popup that shows *what* will be controlled and *why*,
 and lets you choose how long the grant lives (once / 5 min / 10 min / …).
 
+> **Tested end-to-end on Fedora 45:** KDE Plasma 6, GNOME 51 (via the bundled
+> Shell extension), Sway, Hyprland, COSMIC (capture/monitors/input; cosmic-comp
+> exposes no public window API) — plus any EWMH X11 session. Full window control
+> and screenshots on real X servers; under a Wayland compositor's XWayland,
+> window management works but capture does not (rootless XWayland).
+
 ## Features
 
 | Area | Capabilities | How |
