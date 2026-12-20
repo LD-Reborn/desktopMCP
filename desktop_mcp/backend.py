@@ -219,11 +219,57 @@ class Backend(ABC):
         return {"backend": self.name}
 
 
+def _wayland_compositor_backend() -> Backend | None:
+    """Compositor-specific Wayland backends, most specific first."""
+    env = os.environ
+    desktop = env.get("XDG_CURRENT_DESKTOP", "").lower()
+
+    if env.get("HYPRLAND_INSTANCE_SIGNATURE") or "hyprland" in desktop:
+        from .hyprland import HyprlandBackend
+        return HyprlandBackend()
+
+    if env.get("SWAYSOCK") or "sway" in desktop or "i3" in desktop:
+        from .sway import SwayBackend, find_sway_socket
+        try:
+            find_sway_socket()
+        except Exception:
+            if "sway" not in desktop:
+                return None
+        return SwayBackend()
+
+    if "gnome" in desktop or "ubuntu" in desktop:
+        from .gnome import GnomeBackend
+        return GnomeBackend()
+
+    if "cosmic" in desktop:
+        from .cosmic import CosmicBackend
+        return CosmicBackend()
+
+    if "kde" in desktop:
+        from .kwin import KwinBackend
+        return KwinBackend()
+
+    return None
+
+
 def get_backend() -> Backend:
-    """Pick a backend from the session environment."""
-    session = os.environ.get("XDG_SESSION_TYPE", "").lower()
-    kde = "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
-    if session == "wayland" or (session != "x11" and kde and not os.environ.get("DISPLAY")):
+    """Pick a backend from the session environment.
+
+    Selection order on Wayland: Hyprland (HYPRLAND_INSTANCE_SIGNATURE) →
+    sway/i3 (SWAYSOCK / XDG_CURRENT_DESKTOP) → GNOME → COSMIC → KWin.
+    An *unknown* Wayland compositor still gets KwinBackend as before (best
+    guess for KDE setups with a missing/mangled XDG_CURRENT_DESKTOP), which
+    self-reports as broken via clear KwinErrors on every call.
+    On X11 the EWMH-based X11Backend works for any WM/DE.
+    """
+    env = os.environ
+    session = env.get("XDG_SESSION_TYPE", "").lower()
+    kde = "kde" in env.get("XDG_CURRENT_DESKTOP", "").lower()
+    wayland = session == "wayland" or bool(env.get("WAYLAND_DISPLAY"))
+    if wayland or (session != "x11" and kde and not env.get("DISPLAY")):
+        backend = _wayland_compositor_backend()
+        if backend is not None:
+            return backend
         from .kwin import KwinBackend
         return KwinBackend()
     from .x11 import X11Backend

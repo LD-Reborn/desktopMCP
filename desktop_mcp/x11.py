@@ -18,6 +18,9 @@ from .uinput import Injector, uinput_available
 
 log = logging.getLogger("desktop-mcp.x11")
 
+# X.h: #define AllPlanes 0xffffffff — python-xlib does not export it as X.AllPlanes.
+ALL_PLANES = 0xFFFFFFFF
+
 try:
     from Xlib import X, display as xdisplay, error as xerror
     from Xlib.ext import xtest
@@ -46,8 +49,10 @@ class X11Backend(Backend):
     def _conn(self):
         if self._d is None:
             self._d = xdisplay.Display()
-            if self._d.get_error_handler() is None:
-                pass
+            # NOTE: Xlib.display.Display has no get_error_handler(); the old
+            # probe for one raised AttributeError here and killed _conn()
+            # before _setup_atoms() ever ran (every _NET_* lookup then died
+            # with KeyError). Verified on KDE/GNOME/Sway/COSMIC XWayland.
             self._setup_atoms()
         return self._d
 
