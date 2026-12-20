@@ -1,7 +1,8 @@
 # desktopMCP
 
-Desktop-control MCP server for **KDE Plasma 6 on Wayland** — with a **human-in-the-loop
-consent dialog for every action**.
+Desktop-control MCP server for **KDE Plasma, GNOME, Sway, Hyprland and COSMIC**
+(Wayland) plus any **X11** session — with a **human-in-the-loop consent dialog
+for every action**.
 
 An AI agent (opencode, Claude Desktop, …) can screenshot your screens and individual
 windows (even occluded/background ones), move the mouse, type, manage windows and
@@ -53,13 +54,53 @@ and lets you choose how long the grant lives (once / 5 min / 10 min / …).
 * Read-only tools (`desktop_info`, `list_monitors`, `window_info`, …) normally need no
   consent; `DESKTOPMCP_CONSENT_LISTS=strict` makes window enumeration ask too.
 
+## Desktop environment support
+
+The backend is chosen automatically from the session environment
+(`get_backend()` in `desktop_mcp/backend.py`). Everything below was
+end-to-end validated in Fedora 45 VMs (`tests_vm/vm_validate.py`).
+
+| Session | Backend | Windows | Capture | Monitors | Input | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| **KDE Plasma / Wayland** | `kwin` (native) | ✅ full | ✅ incl. occluded windows | ✅ kscreen | ✅ | reference backend |
+| **Sway / wlroots** | `sway` (i3-IPC + grim) | ✅ full | ✅ grim | ✅ | ✅ | minimize=scratchpad; move_resize auto-floats |
+| **Hyprland** | `hyprland` (hyprctl + grim) | ✅ full | ✅ grim | ✅ | ✅ | supports the 0.56+ Lua dispatcher API (`hl.dsp.*`) with legacy fallback |
+| **GNOME / Wayland** | `gnome-shell` (+ companion ext.) | ✅ | ✅ | ✅ DisplayConfig | ✅ | needs the bundled Shell extension for windows + capture (see below) |
+| **COSMIC / Wayland** | `cosmic` (grim + cosmic-randr) | ⚠️ none | ✅ grim | ✅ | ✅ | cosmic-comp exposes no public window API; window ops return a clear not-supported |
+| **any X11 session** | `x11` (EWMH/Xlib) | ✅ full | ✅ (COMPOSITE overlay on a real X server) | ✅ | ✅ | XWayland is rootless → GetImage/capture not available there (window management via xwm still works) |
+
+* Input (uinput) and AT-SPI accessibility are DE-agnostic and work everywhere.
+* Under a Wayland **compositor's XWayland**, the `x11` backend manages X11
+  windows fine but cannot screenshot (rootless XWayland has no root GetImage) —
+  use the compositor's native backend for capture.
+
+### GNOME companion extension
+
+GNOME 49+ allow-lists the private screenshot D-Bus API and removed `Eval` and
+every public window API, so on GNOME the window + capture features go through
+a tiny bundled Shell extension (`gnome-extension/`, exports
+`org.gnome.Shell.DesktopMCP`):
+
+```bash
+gnome-extensions install --force gnome-extension
+gnome-extensions enable desktopmcp@local
+```
+
+On GNOME 51 the shell only rescans `~/.local/share/gnome-shell/extensions` at
+session start, so a **fresh install needs one re-login** to appear.
+Without the extension the GNOME backend still provides monitors + input and
+returns actionable not-supported messages for window/capture ops.
+
 ## Requirements
 
-* KDE Plasma 6 (tested on 6.6 / KWin 6.6, Wayland session)
+* One of: KDE Plasma 6, GNOME (45+ incl. 49/50/51), Sway, Hyprland, COSMIC —
+  Wayland session — **or** any EWMH X11 session.
 * Python ≥ 3.12 with `python3-gi` + gir1.2-atspi-2.0 (system packages), `pip` available
-* `kdialog` (kde-cli-tools), `kscreen-doctor` (kscreen), `kwin` scripting D-Bus
-* optional: `zenity` (dialog fallback), `tesseract` + eng traineddata (OCR),
-  `spectacle` (capture fallback)
+* Consent dialog: `kdialog` (kde-cli-tools) or `zenity` (GTK, non-KDE DEs)
+* Per backend: KDE → `kscreen-doctor`, KWin scripting D-Bus; Sway/Hyprland/COSMIC
+  → `grim` (and `wl-clipboard`/`slurp` optional); GNOME → the companion Shell
+  extension (see above); X11 → `python3-xlib`.
+* optional: `tesseract` + eng traineddata (OCR), `spectacle` (KDE capture fallback)
 
 ## Install
 
@@ -198,13 +239,20 @@ desktop_mcp/
   config.py            env + policy.json settings
   consent.py           grant store (JSON), ConsentManager, ConsentRequest
   dialogs.py           kdialog/zenity/[sudo] consent providers
-  backend.py           backend interface, Monitor/WinInfo/CapResult
+  backend.py           backend interface, Monitor/WinInfo/CapResult, get_backend() DE dispatch
   kwin.py              KWin Wayland backend (ScreenShot2, scripting RPC, kscreen)
-  x11.py               X11 backend (python-xlib) — auto-selected under X11
+  sway.py              Sway backend (native i3-IPC over SWAYSOCK + grim)
+  hyprland.py          Hyprland backend (hyprctl -j + grim; 0.56+ Lua dispatchers)
+  gnome.py             GNOME backend (DisplayConfig, uinput, D-Bus capture, companion ext.)
+  cosmic.py            COSMIC backend (grim capture + cosmic-randr monitors)
+  grimcap.py           shared grim-based capture helper
+  x11.py               X11 backend (python-xlib) — real X servers + XWayland window mgmt
   uinput.py            virtual keyboard+mouse injector (pure Python)
   keymap.py            char/keyname -> keycode mapping for uinput
   a11y.py              AT-SPI2 tree/actions
   ocr.py               tesseract wrapper
+gnome-extension/       GNOME Shell companion extension (DesktopMCP D-Bus)
+tests_vm/              in-guest capability validator (VM lab)
 install.sh             venv + runner + .desktop ScreenShot2 auth + checks
 test_smoke.py          backend smoke test (capture/windows/input)
 test_mcp_client.py     spawns server.py over stdio and exercises MCP calls
