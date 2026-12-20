@@ -64,7 +64,8 @@ class X11Backend(Backend):
                      "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ",
                      "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_ABOVE",
                      "_NET_WM_DESKTOP", "_NET_WM_WINDOW_TYPE", "_NET_WM_PID",
-                     "_NET_CLOSE_WINDOW", "UTF8_STRING", "WM_STATE", "WM_NAME"):
+                     "_NET_CLOSE_WINDOW", "_NET_MOVERESIZE_WINDOW",
+                     "_NET_FRAME_EXTENTS", "UTF8_STRING", "WM_STATE", "WM_NAME"):
             self._atom[name] = d.intern_atom(name)
 
     async def _run(self, fn, *args):
@@ -177,12 +178,12 @@ class X11Backend(Backend):
             try:
                 g = win.get_geometry()
                 root_w = d.screen().root
-                if hasattr(win, "translate_coordinates"):
-                    r = win.translate_coordinates(root_w, 0, 0)
-                    tx, ty = r if isinstance(r, tuple) else (r.x, r.y)
-                else:  # python-xlib < 0.32 name; >= 0.33 returns a reply object
-                    r = win.translate_coords(root_w, 0, 0)
-                    tx, ty = r if isinstance(r, tuple) else (r.x, r.y)
+                # NOTE argument direction: translate_coords converts a point
+                # FROM the argument window INTO self, so ask the ROOT to map
+                # the window's origin (win.translate_coords(root, ...) would
+                # return the negated root position).
+                r = root_w.translate_coords(win, 0, 0)
+                tx, ty = r if isinstance(r, tuple) else (r.x, r.y)
                 geo = (tx, ty, g.width, g.height)
             except Exception:
                 pass
@@ -348,14 +349,110 @@ class X11Backend(Backend):
 
     async def move_resize(self, window: str, x, y, width, height) -> WinInfo:
         w = await self.window_info(window)
-        def go():
+
+        def get_extents():
             win = self._conn().create_resource_object("window", int(w.id))
-            win.configure(x=x if x is not None else w.x, y=y if y is not None else w.y,
-                          width=width if width is not None else w.width,
-                          height=height if height is not None else w.height)
+            try:
+                r = self._get_window_prop(win, self._atom["_NET_FRAME_EXTENTS"])
+                if r and getattr(r, "value", None) and len(r.value) == 4:
+                    return tuple(int(v) for v in r.value)  # l,r,t,b
+            except Exception:
+                pass
+            return (0, 0, 0, 0)
+
+        ext = await self._run(get_extents)
+
+        def ewmh():
+            # _NET_MOVERESIZE_WINDOW speaks frame coordinates; some WMs
+            # (openbox) only honor it with position hints set, hence the
+            # frame-configure fallback below.
+            flags = ((1 << 8) if x is not None else 0) \
+                | ((1 << 9) if y is not None else 0) \
+                | ((1 << 10) if width is not None else 0) \
+                | ((1 << 11) if height is not None else 0)
+            if not flags:
+                return
+            fx = int(x) - ext[0] if x is not None else 0
+            fy = int(y) - ext[2] if y is not None else 0
+            self._send_msg(self._root(), self._atom["_NET_MOVERESIZE_WINDOW"],
+                           0, [flags, fx, fy, width or 0, height or 0])
             self._conn().flush()
-        await self._run(go)
-        return await self.window_info(window)
+        await self._run(ewmh)
+        want = (x, y, width, height)
+
+        def close(info) -> bool:
+            return all(b is None or (a is not None and abs(a - b) <= 12)
+                       for a, b in zip((info.x, info.y, info.width, info.height),
+                                       want))
+
+        info = w
+        for _ in range(6):
+            info = await self.window_info(window)
+            if close(info):
+                return info
+            await asyncio.sleep(0.15)
+
+        def raw():
+            d = self._conn()
+            root_w = d.screen().root
+            win = d.create_resource_object("window", int(w.id))
+            try:
+                par = win.query_tree().parent
+                pid = int(getattr(par, "id", par))
+            except Exception:
+                pid = root_w.id
+            if pid != root_w.id:
+                # Reparenting WM: move/size the WM *frame* so the client lands
+                # at the requested root geometry. Use live root-translated
+                # offsets instead of frame extents -> correct even for nested
+                # frame windows or WMs that omit _NET_FRAME_EXTENTS.
+                frame = d.create_resource_object("window", pid)
+                cr = root_w.translate_coords(win, 0, 0)
+                fr = root_w.translate_coords(frame, 0, 0)
+                f = frame.get_geometry()
+                cg = win.get_geometry()
+                kw = {}
+                if x is not None:
+                    kw["x"] = f.x + int(x) - cr.x
+                if y is not None:
+                    kw["y"] = f.y + int(y) - cr.y
+                if width is not None:
+                    kw["width"] = int(width) + (f.width - cg.width)
+                if height is not None:
+                    kw["height"] = int(height) + (f.height - cg.height)
+                if kw:
+                    frame.configure(**kw)
+                # let the frame settle, then pin the client size exactly
+                d.sync()
+                kw = {}
+                if width is not None:
+                    kw["width"] = int(width)
+                if height is not None:
+                    kw["height"] = int(height)
+                if kw:
+                    win.configure(**kw)
+            else:
+                kw = {}
+                if x is not None:
+                    kw["x"] = int(x)
+                if y is not None:
+                    kw["y"] = int(y)
+                if width is not None:
+                    kw["width"] = int(width)
+                if height is not None:
+                    kw["height"] = int(height)
+                if kw:
+                    win.configure(**kw)
+            d.flush()
+        await self._run(raw)
+        for _ in range(5):
+            info = await self.window_info(window)
+            if all(b is None or (a is not None and abs(a - b) <= 12)
+                   for a, b in zip((info.x, info.y, info.width, info.height),
+                                   want)):
+                break
+            await asyncio.sleep(0.15)
+        return info
 
     async def set_desktop(self, window: str, desktop: str) -> None:
         w = await self.window_info(window)
