@@ -99,6 +99,17 @@ async def main():
 
     # ---- real window lifecycle (skipped where windows API is absent) ----
     if TERM and wins0 is not None:
+        # clean up stale windows from previous failed runs
+        try:
+            for stale in await be.windows():
+                if stale.title and TITLE in stale.title:
+                    try:
+                        await be.close(stale.id)
+                    except Exception:
+                        pass
+            await asyncio.sleep(1.0)
+        except NotSupportedError:
+            pass
         try:
             subprocess.Popen(TERM, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
@@ -158,12 +169,16 @@ async def main():
                 await call("unminimize", be.minimize, wid, False,
                            dump=lambda x: x.minimized)
             await call("close", be.close, wid)
-            await asyncio.sleep(0.8)
-            try:
-                gone = all(not (cand.title and TITLE in cand.title)
-                           for cand in await be.windows())
-            except Exception:
-                gone = True
+            gone = False
+            for _ in range(10):
+                await asyncio.sleep(0.5)
+                try:
+                    gone = all(not (cand.title and TITLE in cand.title)
+                               for cand in await be.windows())
+                except Exception:
+                    gone = True
+                if gone:
+                    break
             rec("window_closed", ok=gone,
                 err=None if gone else RuntimeError("window still present"))
     else:

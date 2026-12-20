@@ -62,6 +62,26 @@ class HyprlandBackend(Backend):
         if isinstance(out, str) and out and "ok" not in out:
             raise HyprlandError(f"dispatch {command!r}: {out[:200]}")
 
+    async def _dispatch_lua(self, expr: str) -> None:
+        """Hyprland >= 0.55: dispatch takes Lua dispatcher expressions
+        (hl.dsp.*) instead of legacy strings; errors come back as text."""
+        proc = await asyncio.to_thread(
+            subprocess.run, [self._hyprctl, "dispatch", expr],
+            capture_output=True, timeout=15)
+        out = (proc.stdout.decode() + proc.stderr.decode()).strip()
+        if proc.returncode != 0 or "error" in out.lower():
+            raise HyprlandError(f"dispatch {expr!r}: {out[:200]}")
+
+    async def _dispatch_compat(self, legacy: str, lua: str) -> None:
+        """Try the legacy string dispatcher first (Hyprland <= 0.54), fall
+        back to the Lua hl.dsp API (>= 0.55)."""
+        try:
+            await self._dispatch(legacy)
+            return
+        except HyprlandError:
+            pass
+        await self._dispatch_lua(lua)
+
     async def _find(self, window: str) -> dict:
         clients = await self._ctl("clients", "-j") or []
         for c in clients:
@@ -136,11 +156,15 @@ class HyprlandBackend(Backend):
 
     async def activate(self, window: str) -> None:
         c = await self._find(window)
-        await self._dispatch(f"focuswindow address:{c['address']}")
+        await self._dispatch_compat(
+            f"focuswindow address:{c['address']}",
+            f'hl.dsp.focus({{ window = "address:{c["address"]}" }})')
 
     async def close(self, window: str) -> None:
         c = await self._find(window)
-        await self._dispatch(f"closewindow address:{c['address']}")
+        await self._dispatch_compat(
+            f"closewindow address:{c['address']}",
+            f'hl.dsp.window.close({{ window = "address:{c["address"]}" }})')
 
     async def minimize(self, window: str, minimize: bool = True) -> WinInfo:
         raise NotSupportedError(
@@ -159,32 +183,55 @@ class HyprlandBackend(Backend):
                 "Hyprland: only 'full' and 'restore' supported "
                 "(pseudo-tiling covers half-maximize workflows)")
         if int(c.get("fullscreen") or 0) != want:
-            await self._dispatch(f"focuswindow address:{c['address']}")
-            await self._dispatch("fullscreen 1")
+            await self._dispatch_compat(
+                f"focuswindow address:{c['address']}",
+                f'hl.dsp.focus({{ window = "address:{c["address"]}" }})')
+            await self._dispatch_compat("fullscreen 1",
+                                        'hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" })')
         return await self.window_info(c["address"])
 
     async def set_fullscreen(self, window: str, on: bool) -> WinInfo:
         c = await self._find(window)
         if bool(int(c.get("fullscreen") or 0)) != bool(on):
-            await self._dispatch(f"focuswindow address:{c['address']}")
-            await self._dispatch("fullscreen 1")
+            await self._dispatch_compat(
+                f"focuswindow address:{c['address']}",
+                f'hl.dsp.focus({{ window = "address:{c["address"]}" }})')
+            await self._dispatch_compat("fullscreen 1",
+                                        'hl.dsp.window.fullscreen({ mode = "fullscreen", action = "toggle" })')
         return await self.window_info(c["address"])
 
     async def move_resize(self, window: str, x: int | None, y: int | None,
                           width: int | None, height: int | None) -> WinInfo:
         c = await self._find(window)
-        await self._dispatch(f"focuswindow address:{c['address']}")
-        if x is not None and y is not None:
-            await self._dispatch(f"movewindowpixel exact {int(x)} {int(y)}")
+        addr = c["address"]
+        await self._dispatch_compat(
+            f"focuswindow address:{addr}",
+            f'hl.dsp.focus({{ window = "address:{addr}" }})')
+        if not c.get("floating"):
+            # absolute geometry only applies to floating windows
+            await self._dispatch_compat("floating 1",
+                                        f'hl.dsp.window.float({{ window = "address:{addr}", action = "enable" }})')
         if width is not None and height is not None:
-            await self._dispatch(f"resizewindowpixel exact {int(width)} {int(height)}")
-        return await self.window_info(c["address"])
+            # NOTE: hl.dsp.window.resize uses x/y for the new SIZE (verified 0.57)
+            await self._dispatch_compat(
+                f"resizewindowpixel exact {int(width)} {int(height)}",
+                f'hl.dsp.window.resize({{ window = "address:{addr}", '
+                f'x = {int(width)}, y = {int(height)} }})')
+        if x is not None and y is not None:
+            await self._dispatch_compat(
+                f"movewindowpixel exact {int(x)} {int(y)}",
+                f'hl.dsp.window.move({{ window = "address:{addr}", '
+                f'x = {int(x)}, y = {int(y)} }})')
+        return await self.window_info(addr)
 
     async def set_desktop(self, window: str, desktop: str) -> None:
         c = await self._find(window)
         ws = str(desktop)
         target = f"id:{int(ws)}" if ws.lstrip("-").isdigit() else f"name:{ws}"
-        await self._dispatch(f"movetoworkspacesilent {target},address:{c['address']}")
+        await self._dispatch_compat(
+            f"movetoworkspacesilent {target},address:{c['address']}",
+            f'hl.dsp.window.move({{ workspace = "{ws}", '
+            f'window = "address:{c["address"]}", follow = false }})')
 
     # ---------------- virtual desktops ----------------
 
@@ -203,7 +250,8 @@ class HyprlandBackend(Backend):
                     or str(d["num"]) == str(desktop) or d["name"] == str(desktop)), None)
         if not hit:
             raise HyprlandError(f"unknown desktop {desktop!r}")
-        await self._dispatch(f"workspace name:{hit['name']}")
+        await self._dispatch_compat(f'workspace name:{hit["name"]}',
+                                    f'hl.dsp.focus({{ workspace = "{hit["name"]}" }})')
 
     # ---------------- input ----------------
 
