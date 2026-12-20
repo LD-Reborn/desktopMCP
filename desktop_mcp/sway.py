@@ -23,7 +23,7 @@ import re
 import struct
 from typing import Any
 
-from .backend import Backend, CapResult, Monitor, WinInfo
+from .backend import Backend, CapResult, Monitor, NotSupportedError, WinInfo
 from .grimcap import grim_capture
 from .uinput import Injector, uinput_available
 
@@ -115,8 +115,8 @@ class SwayBackend(Backend):
     def _collect_cons(node: dict, acc: list[dict], scratchpad: bool = False) -> None:
         if node.get("type") == "output" and node.get("name") == "__i3_scratch":
             scratchpad = True
-        if node.get("type") == "con" and (node.get("pid") or node.get("app_id")
-                                          or node.get("window")):
+        if node.get("type") in ("con", "floating_con") and (
+                node.get("pid") or node.get("app_id") or node.get("window")):
             node["_dmcp_scratchpad"] = scratchpad
             acc.append(node)
         for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
@@ -146,7 +146,9 @@ class SwayBackend(Backend):
 
     async def monitors(self) -> list[Monitor]:
         tree = await self._tree()
-        outs = self._walk(tree, "output")
+        # "__i3"/"__i3_scratch" are hidden scratch containers, not outputs
+        outs = [o for o in self._walk(tree, "output")
+                if not (o.get("name") or "").startswith("__i3")]
         monitors = []
         for o in outs:
             r = o.get("rect") or {}
@@ -225,7 +227,7 @@ class SwayBackend(Backend):
     async def set_maximize(self, window: str, mode: str) -> WinInfo:
         if mode == "full":
             return await self.set_fullscreen(window, True)
-        raise SwayError(
+        raise NotSupportedError(
             "sway is a tiling compositor: maximize is managed by the layout; "
             "only mode='full' (fullscreen) is supported — use move_resize for tiling geometry")
 
@@ -236,10 +238,21 @@ class SwayBackend(Backend):
     async def move_resize(self, window: str, x: int | None, y: int | None,
                           width: int | None, height: int | None) -> WinInfo:
         sel = self._sel(window)
-        if x is not None and y is not None:
-            await self._run_cmd(f"{sel} move position {int(x)} {int(y)}")
-        if width is not None and height is not None:
-            await self._run_cmd(f"{sel} resize set {int(width)} {int(height)}")
+
+        async def apply():
+            if x is not None and y is not None:
+                await self._run_cmd(f"{sel} move position {int(x)} {int(y)}")
+            if width is not None and height is not None:
+                await self._run_cmd(f"{sel} resize set {int(width)} {int(height)}")
+
+        try:
+            await apply()
+        except SwayError as e:
+            if "floating" not in str(e):
+                raise
+            # tiled containers must float before absolute geometry applies
+            await self._run_cmd(f"{sel} floating enable")
+            await apply()
         return await self.window_info(window)
 
     async def set_desktop(self, window: str, desktop: str) -> None:

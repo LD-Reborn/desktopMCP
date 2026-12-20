@@ -27,7 +27,7 @@ from xml.etree import ElementTree
 from dbus_fast import Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
 
-from .backend import Backend, CapResult, Monitor, WinInfo
+from .backend import Backend, CapResult, Monitor, NotSupportedError, WinInfo
 from .uinput import Injector, uinput_available
 
 log = logging.getLogger("desktop-mcp.gnome")
@@ -178,9 +178,9 @@ class GnomeBackend(Backend):
                       region: tuple[int, int, int, int] | None = None,
                       include_cursor: bool = False) -> CapResult:
         if mode == "window":
-            raise GnomeError(_NOT_SUPPORTED)
+            raise NotSupportedError(_NOT_SUPPORTED)
         if mode == "activewindow":
-            raise GnomeError(_NOT_SUPPORTED)
+            raise NotSupportedError(_NOT_SUPPORTED)
         png, w, h = await self._grab_png(include_cursor)
         if mode == "screen":
             mons = await self.monitors()
@@ -278,38 +278,38 @@ class GnomeBackend(Backend):
     # ---------------- unsupported window ops ----------------
 
     async def windows(self) -> list[WinInfo]:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def active_window(self) -> WinInfo | None:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def window_info(self, window: str) -> WinInfo:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def activate(self, window: str) -> None:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def close(self, window: str) -> None:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def minimize(self, window: str, minimize: bool = True) -> WinInfo:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def set_maximize(self, window: str, mode: str) -> WinInfo:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def set_fullscreen(self, window: str, on: bool) -> WinInfo:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def move_resize(self, window: str, x, y, width, height) -> WinInfo:
-        raise GnomeError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def desktops(self) -> list[dict]:
-        raise GnomeError("GNOME workspaces are dynamic with no stable API; "
+        raise NotSupportedError("GNOME workspaces are dynamic with no stable API; "
                          "use input_press with super+Prior/Next chords instead")
 
     async def switch_desktop(self, desktop: str) -> None:
-        raise GnomeError("GNOME workspaces are dynamic; switch with key chords "
+        raise NotSupportedError("GNOME workspaces are dynamic; switch with key chords "
                          "(input_press 'super+Next') instead")
 
     # ---------------- input ----------------

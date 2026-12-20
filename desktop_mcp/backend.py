@@ -72,6 +72,10 @@ class CapResult:
     meta: dict
 
 
+class NotSupportedError(RuntimeError):
+    """Capability intentionally unavailable on this compositor (no API)."""
+
+
 class Backend(ABC):
     """Interface implemented by kwin-wayland / x11 backends."""
 

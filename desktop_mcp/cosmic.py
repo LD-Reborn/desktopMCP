@@ -17,7 +17,7 @@ import re
 import shutil
 import subprocess
 
-from .backend import Backend, CapResult, Monitor, WinInfo
+from .backend import Backend, CapResult, Monitor, NotSupportedError, WinInfo
 from .grimcap import grim_capture
 from .uinput import Injector, uinput_available
 
@@ -125,37 +125,37 @@ class CosmicBackend(Backend):
     # ---------------- unsupported window ops ----------------
 
     async def windows(self) -> list[WinInfo]:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def active_window(self) -> WinInfo | None:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def window_info(self, window: str) -> WinInfo:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def activate(self, window: str) -> None:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def close(self, window: str) -> None:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def minimize(self, window: str, minimize: bool = True) -> WinInfo:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def set_maximize(self, window: str, mode: str) -> WinInfo:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def set_fullscreen(self, window: str, on: bool) -> WinInfo:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def move_resize(self, window: str, x, y, width, height) -> WinInfo:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def desktops(self) -> list[dict]:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     async def switch_desktop(self, desktop: str) -> None:
-        raise CosmicError(_NOT_SUPPORTED)
+        raise NotSupportedError(_NOT_SUPPORTED)
 
     # ---------------- input ----------------
 
@@ -200,7 +200,7 @@ class CosmicBackend(Backend):
                       region: tuple[int, int, int, int] | None = None,
                       include_cursor: bool = False) -> CapResult:
         if mode in ("window", "activewindow"):
-            raise CosmicError(_NOT_SUPPORTED)
+            raise NotSupportedError(_NOT_SUPPORTED)
         if mode == "screen" and not monitor:
             mons = await self.monitors()
             monitor = next((m.name for m in mons if m.primary), mons[0].name)

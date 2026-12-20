@@ -18,7 +18,7 @@ from .uinput import Injector, uinput_available
 
 log = logging.getLogger("desktop-mcp.x11")
 
-# X.h: #define AllPlanes 0xffffffff — python-xlib does not export it as X.AllPlanes.
+# X.h: #define AllPlanes 0xffffffff — python-xlib does not export it at all.
 ALL_PLANES = 0xFFFFFFFF
 
 try:
@@ -64,7 +64,7 @@ class X11Backend(Backend):
                      "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ",
                      "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_ABOVE",
                      "_NET_WM_DESKTOP", "_NET_WM_WINDOW_TYPE", "_NET_WM_PID",
-                     "UTF8_STRING", "WM_STATE"):
+                     "_NET_CLOSE_WINDOW", "UTF8_STRING", "WM_STATE", "WM_NAME"):
             self._atom[name] = d.intern_atom(name)
 
     async def _run(self, fn, *args):
@@ -75,7 +75,25 @@ class X11Backend(Backend):
 
     def _send_msg(self, win, atom: int, mask: int, data: list[int]):
         d = self._conn()
-        ev = xevent.ClientMessage(window=win, client_data=(32, data), message_type=atom)
+        data = list(data)
+        for build in (
+            # python-xlib 0.31 spelling
+            lambda dd: xevent.ClientMessage(window=win, client_data=(32, dd),
+                                            message_type=atom),
+            # python-xlib >= 0.33 renamed the fields…
+            lambda dd: xevent.ClientMessage(window=win, data=(32, dd),
+                                            client_type=atom),
+            # …and validates the full 20-LONG EWMH payload
+            lambda dd: xevent.ClientMessage(window=win, data=(32, (dd + [0] * 20)[:20]),
+                                            client_type=atom),
+        ):
+            try:
+                ev = build(data)
+                break
+            except (TypeError, Exception):  # noqa: BLE001
+                continue
+        else:
+            raise X11Error("cannot construct ClientMessage with this python-xlib")
         win.send_event(event=ev, event_mask=mask)
         d.flush()
 
@@ -139,6 +157,12 @@ class X11Backend(Backend):
             p = self._get_window_prop(win, self._atom["_NET_WM_NAME"], self._atom["UTF8_STRING"])
             if p:
                 title = p.value.decode(errors="replace") if isinstance(p.value, bytes) else str(p.value)
+            if not title:
+                # legacy clients (xterm, SDL, …) only set WM_NAME/STRING
+                p = self._get_window_prop(win, self._atom["WM_NAME"], X.AnyPropertyType)
+                if p is not None and p.value:
+                    title = p.value.decode(errors="replace") if isinstance(p.value, bytes) \
+                        else str(p.value)
             wm_class = None
             try:
                 c = win.get_wm_class()
@@ -152,7 +176,13 @@ class X11Backend(Backend):
             geo = None
             try:
                 g = win.get_geometry()
-                tx, ty = win.translate_coordinates(d.screen().root, 0, 0)
+                root_w = d.screen().root
+                if hasattr(win, "translate_coordinates"):
+                    r = win.translate_coordinates(root_w, 0, 0)
+                    tx, ty = r if isinstance(r, tuple) else (r.x, r.y)
+                else:  # python-xlib < 0.32 name; >= 0.33 returns a reply object
+                    r = win.translate_coords(root_w, 0, 0)
+                    tx, ty = r if isinstance(r, tuple) else (r.x, r.y)
                 geo = (tx, ty, g.width, g.height)
             except Exception:
                 pass
@@ -267,9 +297,26 @@ class X11Backend(Backend):
     async def close(self, window: str) -> None:
         w = await self.window_info(window)
         def go():
-            self._send_msg(self._root(), self._atom["_NET_CLOSE_WINDOW"],
-                           X.SubstructureNotifyMask | X.SubstructureRedirectMask,
-                           [int(w.id), 2, 0, 0, 0])
+            d = self._conn()
+            win = d.create_resource_object("window", int(w.id))
+            delete = None
+            try:
+                protos = win.get_wm_protocols()
+                plist = getattr(protos, "protocols", protos) or []  # 0.33: bare array
+                names = [d.get_atom_name(a) for a in plist]
+                if "WM_DELETE_WINDOW" in names:
+                    delete = d.intern_atom("WM_DELETE_WINDOW")
+            except Exception:
+                pass
+            if delete is not None:
+                # direct WM_PROTOCOLS delete: works on plain WMs and XWayland
+                # xwm, which often ignore _NET_CLOSE_WINDOW on root
+                self._send_msg(win, d.intern_atom("WM_PROTOCOLS"), 0,
+                               [delete, X.CurrentTime, 0, 0, 0])
+            else:
+                self._send_msg(self._root(), self._atom["_NET_CLOSE_WINDOW"],
+                               X.SubstructureNotifyMask | X.SubstructureRedirectMask,
+                               [int(w.id), 2, 0, 0, 0])
         await self._run(go)
 
     async def minimize(self, window: str, minimize: bool = True) -> WinInfo:
@@ -504,16 +551,53 @@ class X11Backend(Backend):
 
     # ---------------- capture ----------------
 
-    def _ximage_to_png(self, xi) -> bytes:
+    def _ximage_to_png(self, xi, w: int | None = None, h: int | None = None) -> bytes:
+        """Decode a GetImage reply into PNG.
+
+        python-xlib 0.31 wraps replies in an XImage with get_as_image();
+        python-xlib >= 0.33 returns the raw reply (.data bytes + _data dict,
+        which unfortunately lacks width/height -> caller passes them).
+        """
         import io
         from PIL import Image
-        w, h = xi.width, xi.height
-        raw = xi.get_as_image("BGRA")
-        img = Image.frombytes("RGBA", (w, h), raw, "raw", "BGRA")
+        conv = getattr(xi, "get_as_image", None)
+        if callable(conv) and hasattr(xi, "width"):
+            raw = conv("BGRA")
+            img = Image.frombytes("RGBA", (xi.width, xi.height), raw, "raw", "BGRA")
+        else:
+            def fld(name):
+                v = getattr(xi, name, None)
+                if v is None:
+                    d = getattr(xi, "_data", None)
+                    if isinstance(d, dict):
+                        v = d.get(name)
+                return v
+            data = fld("data")
+            w, h = fld("width") or w, fld("height") or h
+            if data is None or not w or not h:
+                raise X11Error(f"cannot decode XImage reply {type(xi).__name__}")
+            stride = len(data) // int(h)
+            img = Image.frombytes("RGB", (int(w), int(h)), data, "raw", "BGRX", stride)
         img = img.convert("RGB")
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
+
+    def _grab_screen_pixels(self, d, x, y, w, h):
+        """Screen grab preferring the COMPOSITE overlay window: plain root
+        GetImage raises BadMatch on XWayland and misses the compositor output
+        on redirected X11; the overlay always holds the final composited
+        screen wherever COMPOSITE exists (XWayland, KDE/X11, GNOME/X11…)."""
+        try:
+            import Xlib.ext.composite  # noqa: F401  (registers ext methods)
+            ow = d.screen().root.composite_get_overlay_window()
+            ow = getattr(ow, "overlay_window", None) or getattr(ow, "overlay_win", None)
+            if not hasattr(ow, "get_image"):
+                ow = d.create_resource_object("window", int(ow))
+            return ow.get_image(x, y, w, h, format=X.ZPixmap, plane_mask=ALL_PLANES)
+        except Exception:
+            return d.screen().root.get_image(x, y, w, h,
+                                             format=X.ZPixmap, plane_mask=ALL_PLANES)
 
     async def capture(self, mode, monitor=None, window=None, region=None,
                       include_cursor: bool = False) -> CapResult:
@@ -524,11 +608,15 @@ class X11Backend(Backend):
                     raise X11Error("window required")
                 win = d.create_resource_object("window", int(window))
                 g = win.get_geometry()
-                xi = win.get_image(0, 0, g.width, g.height, X.AllPlanes, X.ZPixmap)
-                return self._ximage_to_png(xi), {"width": g.width, "height": g.height,
-                                                 "capture": "window",
-                                                 "note": "direct window grab; occluded parts included, "
-                                                         "unredirected content may be black"}
+                # NOTE kwargs required: python-xlib >= 1.0 reordered get_image to
+                # (x, y, w, h, format, plane_mask); 0.31 had plane_mask before format.
+                xi = win.get_image(0, 0, g.width, g.height,
+                                   format=X.ZPixmap, plane_mask=ALL_PLANES)
+                return self._ximage_to_png(xi, g.width, g.height), {
+                    "width": g.width, "height": g.height,
+                    "capture": "window",
+                    "note": "direct window grab; occluded parts included, "
+                            "unredirected content may be black"}
             if mode == "area" and region:
                 x, y, w, h = region
             elif mode == "screen" and monitor:
@@ -541,7 +629,8 @@ class X11Backend(Backend):
                 mons = self._sync_monitors()
                 bx, by, bw, bh = self.desktop_bounds(mons)
                 x, y, w, h = bx, by, bw, bh
-            xi = d.screen().root.get_image(x, y, w, h, X.AllPlanes, X.ZPixmap)
-            return self._ximage_to_png(xi), {"width": w, "height": h, "capture": mode}
+            xi = self._grab_screen_pixels(d, x, y, w, h)
+            return self._ximage_to_png(xi, w, h), {"width": w, "height": h,
+                                                   "capture": mode}
         png, meta = await self._run(go)
         return CapResult(png=png, meta=meta)

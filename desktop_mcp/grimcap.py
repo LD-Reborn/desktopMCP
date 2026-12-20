@@ -52,7 +52,7 @@ async def grim_capture(mode: str, rect: tuple[int, int, int, int] | None = None,
         if not rect:
             raise GrimError(f"{mode} capture requires a region")
         x, y, w, h = (int(v) for v in rect)
-        args += ["-g", f"{w}x{h}+{x}+{y}"]
+        args += ["-g", f"{x},{y} {w}x{h}"]  # grim geometry: "X,Y WxH"
     elif mode not in ("workspace", "activewindow"):
         raise GrimError(f"bad capture mode {mode}")
 

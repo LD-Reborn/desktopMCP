@@ -18,7 +18,7 @@ import os
 import shutil
 import subprocess
 
-from .backend import Backend, CapResult, Monitor, WinInfo
+from .backend import Backend, CapResult, Monitor, NotSupportedError, WinInfo
 from .grimcap import grim_capture
 from .uinput import Injector, uinput_available
 
@@ -143,7 +143,7 @@ class HyprlandBackend(Backend):
         await self._dispatch(f"closewindow address:{c['address']}")
 
     async def minimize(self, window: str, minimize: bool = True) -> WinInfo:
-        raise HyprlandError(
+        raise NotSupportedError(
             "Hyprland has no window minimize concept; 'hide' via "
             "dispatch movetoworkspacesilent is not equivalent. Input+uinput "
             "super-key workflows are the practical alternative.")
@@ -155,7 +155,7 @@ class HyprlandBackend(Backend):
         elif mode == "restore":
             want = 0
         else:
-            raise HyprlandError(
+            raise NotSupportedError(
                 "Hyprland: only 'full' and 'restore' supported "
                 "(pseudo-tiling covers half-maximize workflows)")
         if int(c.get("fullscreen") or 0) != want:
