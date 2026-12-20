@@ -75,6 +75,12 @@ class CosmicBackend(Backend):
                     return mons
             except (CosmicError, json.JSONDecodeError, KeyError, TypeError, ValueError):
                 pass
+        if shutil.which("cosmic-randr"):
+            try:
+                out = await self._run(["cosmic-randr", "list"])
+                return self._parse_cosmic_randr(out)
+            except CosmicError:
+                pass
         if shutil.which("wlr-randr"):
             out = await self._run(["wlr-randr"])
             return self._parse_wlr_randr(out)
@@ -83,6 +89,62 @@ class CosmicBackend(Backend):
         return [Monitor(name="screen0", model=None, x=0, y=0,
                         width=cap.meta["width"], height=cap.meta["height"],
                         primary=True)]
+
+    @staticmethod
+    def _parse_cosmic_randr(out: str) -> list[Monitor]:
+        """`cosmic-randr list` (COSMIC 1.x): one block per output, e.g.
+
+        Virtual-1 (enabled)
+          Make: Red Hat, Inc.
+          Model: QEMU Monitor
+          Position: 0,0
+          Scale: 100%
+          Mode: 1280x800 @ 50.00Hz (preferred)
+        """
+        out = re.sub(r"\x1b\[[0-9;]*m", "", out)  # cosmic-randr colorizes
+        mons: list[Monitor] = []
+        cur: dict | None = None
+        def flush():
+            if cur and cur.get("w"):
+                mons.append(Monitor(
+                    name=cur["name"], model=cur.get("model"),
+                    x=cur.get("x", 0), y=cur.get("y", 0),
+                    width=cur["w"], height=cur["h"],
+                    scale=cur.get("scale", 1.0),
+                    primary=(len(mons) == 0),
+                    enabled=cur.get("enabled", True)))
+        for line in out.splitlines():
+            m = re.match(r"^(\S+)(\s+\((.*)\))?\s*$", line)
+            if m and not line.startswith((" ", "\t")):
+                flush()
+                cur = {"name": m.group(1),
+                       "enabled": "disabled" not in (m.group(3) or "")}
+                continue
+            if cur is None:
+                continue
+            s = line.strip()
+            mm = re.match(r"Make:\s*(.+)$", s)
+            if mm:
+                cur["make"] = mm.group(1).strip()
+            mm = re.match(r"Model:\s*(.+)$", s)
+            if mm:
+                cur["model"] = mm.group(1).strip()
+            mm = re.match(r"Position:\s*(-?\d+),(-?\d+)", s)
+            if mm:
+                cur["x"], cur["y"] = int(mm.group(1)), int(mm.group(2))
+            mm = re.match(r"Scale:\s*(\d+(?:\.\d+)?)%?", s)
+            if mm:
+                sc = float(mm.group(1))
+                cur["scale"] = sc / 100 if sc > 4 else sc
+            mm = re.match(r"(\d+)x(\d+)\s*@", s)
+            if mm:  # mode list entries: "1280x800 @ 74.994 Hz (current)"
+                if "(current)" in s or (not cur.get("w")
+                                        and "(preferred)" in s):
+                    cur["w"], cur["h"] = int(mm.group(1)), int(mm.group(2))
+        flush()
+        if not mons:
+            raise CosmicError("cosmic-randr output unparsed")
+        return mons
 
     @staticmethod
     def _parse_wlr_randr(out: str) -> list[Monitor]:
