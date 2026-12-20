@@ -31,6 +31,7 @@ TITLE = "dmcptest"
 _TERM_BY_VARIANT = {"gnome": ["gnome-terminal", "--title", TITLE, "--", "sleep", "3600"],
                     "sway": ["foot", "--title=" + TITLE, "sleep", "3600"],
                     "hyprland": ["foot", "--title=" + TITLE, "sleep", "3600"],
+                    "kde": ["foot", "--title=" + TITLE, "sleep", "3600"],
                     "cosmic": None}  # no terminal guaranteed installed
 TERM = (_TERM_BY_VARIANT.get(VARIANT, ["xterm", "-T", TITLE, "-e", "sleep", "3600"])
         if PROFILE == "wayland" else ["xterm", "-T", TITLE, "-e", "sleep", "3600"])

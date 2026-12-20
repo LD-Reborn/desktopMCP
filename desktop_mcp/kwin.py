@@ -179,7 +179,14 @@ function handle(req) {
         if (typeof req.y === "number") g.y = req.y;
         if (typeof req.width === "number") g.width = req.width;
         if (typeof req.height === "number") g.height = req.height;
-        w.frameGeometry = g;
+        // Plasma 6.x: the invokable move()/resize() are the reliable setters;
+        // plain frameGeometry assignment is a silent no-op for many CSD clients.
+        var ok = false;
+        try {
+            if (typeof w.move === "function") { w.move(g.x, g.y); ok = true; }
+            if (typeof w.resize === "function") w.resize(g.width, g.height);
+        } catch (e) { ok = false; }
+        if (!ok) w.frameGeometry = g;
         return winInfo(w);
     }
     case "close": {
@@ -523,7 +530,17 @@ class KwinBackend(Backend):
             req["width"] = int(width)
         if height is not None:
             req["height"] = int(height)
-        return self._to_wininfo(await self.script(req))
+        info = self._to_wininfo(await self.script(req))
+        # kwin applies moves/resizes asynchronously; follow until settled
+        want = (x, y, width, height)
+        for _ in range(10):
+            got = (info.x, info.y, info.width, info.height)
+            if all(b is None or (a is not None and abs(a - b) <= 12)
+                   for a, b in zip(got, want)):
+                break
+            await asyncio.sleep(0.15)
+            info = await self.window_info(window)
+        return info
 
     async def set_desktop(self, window: str, desktop: str) -> None:
         if desktop in ("all", "*"):
